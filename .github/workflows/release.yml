@@ -1,0 +1,182 @@
+name: release
+# Builds Aseprite (GUI + Lua scripting, which Aseprite MCP servers drive via
+# `aseprite --batch --script`) for Windows x64 and Linux x64, then publishes
+# the binaries as a GitHub release.
+#
+#  - push to main : refreshes a rolling pre-release tagged "latest"
+#  - push of v*   : creates a release for that tag
+#  - manual run   : same as a tag push, using the tag you enter
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to create/update (e.g. v1.0.0)'
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: build-${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { name: windows-x64, os: windows-latest }
+          - { name: linux-x64, os: ubuntu-latest }
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: 'recursive'
+    - name: Install Dependencies
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y \
+          libpixman-1-dev libfreetype6-dev libharfbuzz-dev zlib1g-dev \
+          libx11-dev libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev \
+          libfontconfig1-dev xvfb
+    - name: Install Skia
+      shell: bash
+      run: |
+        if [[ "${{ runner.os }}" == "Windows" ]] ; then
+          this_dir=$(cygpath "${{ github.workspace }}")
+        else
+          this_dir="${{ github.workspace }}"
+        fi
+        skia_url=$(source $this_dir/laf/misc/skia-url.sh | xargs)
+        skia_file=$(basename $skia_url)
+        curl --ssl-revoke-best-effort -L -o "$skia_file" "$skia_url"
+        unzip -q "$skia_file" -d skia
+    - name: ccache
+      uses: hendrikmuhs/ccache-action@v1.2.23
+      if: runner.os == 'Linux'
+      with:
+        key: release-${{ matrix.name }}
+    - uses: aseprite/get-ninja@main
+    - uses: TheMrMilchmann/setup-msvc-dev@v4
+      if: runner.os == 'Windows'
+      with:
+        arch: x64
+    - name: Generating Makefiles
+      shell: bash
+      run: |
+        if [[ "${{ runner.os }}" == "Windows" ]] ; then
+          export enable_ccache=off
+        else
+          export enable_ccache=on
+        fi
+        cmake -S . -B build -G Ninja \
+          -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+          -DENABLE_TESTS=OFF \
+          -DENABLE_SCRIPTING=ON \
+          -DENABLE_CCACHE=$enable_ccache \
+          -DLAF_BACKEND=skia \
+          -DSKIA_DIR=$(realpath skia) \
+          -DSKIA_LIBRARY_DIR=$(realpath skia/out/Release-x64)
+    - name: Compiling
+      shell: bash
+      run: cd build && ninja aseprite
+    - name: Smoke test (batch scripting, as used by Aseprite MCP)
+      shell: bash
+      run: |
+        cat > smoke.lua <<'LUA'
+        local spr = Sprite(8, 8)
+        app.useTool{ tool="pencil", color=Color(255,0,0), points={Point(1,1), Point(6,6)} }
+        spr:saveAs("smoke.png")
+        print("aseprite " .. app.version .. " scripting OK")
+        LUA
+        if [[ "${{ runner.os }}" == "Linux" ]] ; then
+          xvfb-run ./build/bin/aseprite --batch --script smoke.lua
+        else
+          ./build/bin/aseprite.exe --batch --script smoke.lua
+        fi
+        test -f smoke.png
+    - name: Package (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $dir = "aseprite-${{ matrix.name }}"
+        New-Item -ItemType Directory $dir | Out-Null
+        Copy-Item build/bin/aseprite.exe $dir/
+        Copy-Item build/bin/data $dir/data -Recurse
+        Copy-Item EULA.txt, README.md $dir/
+        @"
+        Aseprite MCP setup
+        ------------------
+        Point your Aseprite MCP server at aseprite.exe in this folder:
+
+          set ASEPRITE_PATH=C:\path\to\$dir\aseprite.exe
+
+        MCP servers drive it via:  aseprite.exe --batch --script <file.lua>
+        Keep the 'data' folder next to aseprite.exe.
+        "@ | Set-Content $dir/MCP-README.txt
+        Compress-Archive -Path $dir -DestinationPath "$dir.zip"
+    - name: Package (Linux)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        dir=aseprite-${{ matrix.name }}
+        mkdir $dir
+        cp build/bin/aseprite $dir/
+        cp -r build/bin/data $dir/data
+        cp EULA.txt README.md $dir/
+        cat > $dir/MCP-README.txt <<TXT
+        Aseprite MCP setup
+        ------------------
+        Point your Aseprite MCP server at the aseprite binary in this folder:
+
+          export ASEPRITE_PATH=/path/to/$dir/aseprite
+
+        MCP servers drive it via:  aseprite --batch --script <file.lua>
+        Keep the 'data' folder next to the aseprite binary.
+        TXT
+        tar czf $dir.tar.gz $dir
+    - uses: actions/upload-artifact@v4
+      with:
+        name: aseprite-${{ matrix.name }}
+        path: |
+          aseprite-${{ matrix.name }}.zip
+          aseprite-${{ matrix.name }}.tar.gz
+        if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+    - uses: actions/download-artifact@v4
+      with:
+        pattern: aseprite-*
+        path: dist
+        merge-multiple: true
+    - name: Publish release
+      shell: bash
+      run: |
+        if [[ "${{ github.ref_type }}" == "branch" ]]; then
+          # Rolling pre-release rebuilt from every push to main
+          tag=latest
+          title="Aseprite latest (${GITHUB_SHA::7})"
+          extra="--prerelease"
+          gh release delete "$tag" --cleanup-tag --yes 2>/dev/null || true
+        else
+          tag="${{ github.event.inputs.tag || github.ref_name }}"
+          title="Aseprite $tag"
+          extra=""
+          gh release delete "$tag" --yes 2>/dev/null || true
+        fi
+        gh release create "$tag" dist/* \
+          --title "$title" --target "$GITHUB_SHA" --generate-notes $extra
