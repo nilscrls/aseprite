@@ -3,18 +3,11 @@ name: release
 # `aseprite --batch --script`) for Windows x64 and Linux x64, then publishes
 # the binaries as a GitHub release.
 #
-#  - push to main : refreshes a rolling pre-release tagged "latest"
-#  - push of v*   : creates a release for that tag
-#  - manual run   : same as a tag push, using the tag you enter
+# Runs only when a release tag (v*) is pushed, e.g.:
+#   git tag v0.1.0 && git push origin v0.1.0
 on:
   push:
-    branches: [main]
     tags: ['v*']
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: 'Release tag to create/update (e.g. v1.0.0)'
-        required: true
 
 permissions:
   contents: write
@@ -29,7 +22,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - { name: windows-x64, os: windows-latest }
@@ -95,7 +88,7 @@ jobs:
         local spr = Sprite(8, 8)
         app.useTool{ tool="pencil", color=Color(255,0,0), points={Point(1,1), Point(6,6)} }
         spr:saveAs("smoke.png")
-        print("aseprite " .. app.version .. " scripting OK")
+        print("aseprite " .. tostring(app.version) .. " scripting OK")
         LUA
         if [[ "${{ runner.os }}" == "Linux" ]] ; then
           xvfb-run ./build/bin/aseprite --batch --script smoke.lua
@@ -166,17 +159,6 @@ jobs:
     - name: Publish release
       shell: bash
       run: |
-        if [[ "${{ github.ref_type }}" == "branch" ]]; then
-          # Rolling pre-release rebuilt from every push to main
-          tag=latest
-          title="Aseprite latest (${GITHUB_SHA::7})"
-          extra="--prerelease"
-          gh release delete "$tag" --cleanup-tag --yes 2>/dev/null || true
-        else
-          tag="${{ github.event.inputs.tag || github.ref_name }}"
-          title="Aseprite $tag"
-          extra=""
-          gh release delete "$tag" --yes 2>/dev/null || true
-        fi
-        gh release create "$tag" dist/* \
-          --title "$title" --target "$GITHUB_SHA" --generate-notes $extra
+        gh release delete "$GITHUB_REF_NAME" --yes 2>/dev/null || true
+        gh release create "$GITHUB_REF_NAME" dist/* \
+          --title "Aseprite $GITHUB_REF_NAME" --verify-tag --generate-notes
