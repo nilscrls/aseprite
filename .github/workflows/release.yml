@@ -29,7 +29,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - { name: windows-x64, os: windows-latest }
@@ -95,7 +95,7 @@ jobs:
         local spr = Sprite(8, 8)
         app.useTool{ tool="pencil", color=Color(255,0,0), points={Point(1,1), Point(6,6)} }
         spr:saveAs("smoke.png")
-        print("aseprite " .. app.version .. " scripting OK")
+        print("aseprite " .. tostring(app.version) .. " scripting OK")
         LUA
         if [[ "${{ runner.os }}" == "Linux" ]] ; then
           xvfb-run ./build/bin/aseprite --batch --script smoke.lua
