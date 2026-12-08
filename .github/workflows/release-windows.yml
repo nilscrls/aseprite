@@ -1,0 +1,108 @@
+name: release-windows
+# Builds a Windows x64 Aseprite (GUI + Lua scripting, which is what
+# Aseprite MCP servers drive via `aseprite --batch --script`) and
+# publishes it as a GitHub release.
+#
+# Run it by pushing a tag (git tag v1.0.0 && git push origin v1.0.0)
+# or manually from the Actions tab (workflow_dispatch).
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to create/update (e.g. v1.0.0)'
+        required: true
+      prerelease:
+        description: 'Mark the release as a pre-release'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: 'recursive'
+    - name: Install Skia
+      shell: bash
+      run: |
+        this_dir=$(cygpath "${{ github.workspace }}")
+        skia_url=$(source $this_dir/laf/misc/skia-url.sh | xargs)
+        skia_file=$(basename $skia_url)
+        curl --ssl-revoke-best-effort -L -o "$skia_file" "$skia_url"
+        unzip -q "$skia_file" -d skia
+    - uses: aseprite/get-ninja@main
+    - uses: TheMrMilchmann/setup-msvc-dev@v4
+      with:
+        arch: x64
+    - name: Generating Makefiles
+      shell: bash
+      run: |
+        cmake -S . -B build -G Ninja \
+          -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+          -DENABLE_TESTS=OFF \
+          -DENABLE_SCRIPTING=ON \
+          -DENABLE_CCACHE=OFF \
+          -DENABLE_UI=ON \
+          -DLAF_BACKEND=skia \
+          -DSKIA_DIR=$(realpath skia) \
+          -DSKIA_LIBRARY_DIR=$(realpath skia/out/Release-x64)
+    - name: Compiling
+      shell: bash
+      run: cd build && ninja aseprite
+    - name: Smoke test (batch scripting, as used by Aseprite MCP)
+      shell: bash
+      run: |
+        cat > smoke.lua <<'LUA'
+        local spr = Sprite(8, 8)
+        app.useTool{ tool="pencil", color=Color(255,0,0), points={Point(1,1), Point(6,6)} }
+        spr:saveAs("smoke.png")
+        print("aseprite " .. app.version .. " scripting OK")
+        LUA
+        ./build/bin/aseprite.exe --batch --script smoke.lua
+        test -f smoke.png
+    - name: Package
+      shell: pwsh
+      run: |
+        $dir = "aseprite-windows-x64"
+        New-Item -ItemType Directory $dir | Out-Null
+        Copy-Item build/bin/aseprite.exe $dir/
+        Copy-Item build/bin/data $dir/data -Recurse
+        Copy-Item EULA.txt, README.md $dir/
+        @"
+        Aseprite MCP setup
+        ------------------
+        Point your Aseprite MCP server at aseprite.exe in this folder, e.g.
+
+          set ASEPRITE_PATH=C:\path\to\aseprite-windows-x64\aseprite.exe
+
+        MCP servers drive it via:  aseprite.exe --batch --script <file.lua>
+        Keep the 'data' folder next to aseprite.exe.
+        "@ | Set-Content $dir/MCP-README.txt
+        Compress-Archive -Path $dir -DestinationPath "$dir-$env:TAG.zip"
+    - uses: actions/upload-artifact@v4
+      with:
+        name: aseprite-windows-x64
+        path: aseprite-windows-x64-*.zip
+    - name: Create release
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        extra=""
+        if [[ "${{ github.event.inputs.prerelease }}" == "true" ]]; then extra="--prerelease"; fi
+        if gh release view "$TAG" >/dev/null 2>&1; then
+          gh release upload "$TAG" aseprite-windows-x64-*.zip --clobber
+        else
+          gh release create "$TAG" aseprite-windows-x64-*.zip \
+            --title "Aseprite $TAG (Windows x64)" \
+            --generate-notes --target "${{ github.sha }}" $extra
+        fi
